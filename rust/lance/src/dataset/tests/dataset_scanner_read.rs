@@ -374,6 +374,56 @@ async fn test_list_structure_element_types(
     );
 }
 
+#[tokio::test]
+async fn test_list_transforms_skip_values() {
+    // list<int32>: [NULL, [], [1], [2, 1, 2], [3, 3]]. The transforms preserve
+    // null-ness (and array_sort the length), so the structural read can skip the
+    // values without changing the result.
+    let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 1, 2, 3, 3]));
+    let lists: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        OffsetBuffer::new(vec![0_i32, 0, 0, 1, 4, 6].into()),
+        values,
+        Some(NullBuffer::from(vec![false, true, true, true, true])),
+    ));
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "items",
+        lists.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![lists]).unwrap();
+    let expressions = [
+        ("sorted_null", "array_sort(items) IS NULL"),
+        ("distinct_null", "array_distinct(items) IS NULL"),
+        ("sorted_length", "array_length(array_sort(items))"),
+    ];
+    let projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+        &expressions,
+    )
+    .unwrap();
+    let expected = projection.project_batch(batch.clone()).await.unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let actual = dataset
+        .scan()
+        .project_with_transform(&expressions)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
 #[rstest]
 #[case::list_binary_22(false, false, false, LanceFileVersion::V2_2, "fullzip")]
 #[case::list_binary_23(false, false, false, LanceFileVersion::V2_3, "fullzip")]
